@@ -93,7 +93,7 @@ class ResNetEncoder(nn.Module):
 
         head = nn.Sequential(
             nn.Conv2d(in_channels, feat_channels[0], 7, 2, 3),
-            nn.BatchNorm2d(64), nn.ReLU(True),
+            nn.BatchNorm2d(feat_channels[0]), nn.ReLU(True),
             nn.MaxPool2d(3, 2, 1)
         )
 

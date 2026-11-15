@@ -29,9 +29,6 @@ def main(
 
         action_horizon = 1,
         traject_horizon = (2, 3),
-
-        ep_key = "episode_idx",
-        frame_key = "frame_idx",
     )
 
     dm = Pi0LeRobotDataModule(

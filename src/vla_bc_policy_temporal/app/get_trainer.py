@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Optional, Sequence
 
 import lightning.pytorch as pl
 import optuna
@@ -21,7 +21,11 @@ def get_trainer(
 
     gradient_clip_val: Optional[float] = 1.0,
 
-    optuna_trial: Optional[optuna.Trial] = None
+    optuna_trial: Optional[optuna.Trial] = None,
+
+    log_dir: Optional[str] = None,
+    extra_callbacks: Optional[Sequence[pl.Callback]] = None,
+    enable_progress_bar: bool = True,
 ):
     from pathlib import Path
     import vla_bc_policy_temporal
@@ -35,7 +39,14 @@ def get_trainer(
 
     monitor_metrics = f"val_{key_metrics_name}"
 
-    BC_POLICY_CKPT_DIR = os.environ.get("BC_POLICY_TEMPORAL_CKPT_DIR", (Path(vla_bc_policy_temporal.__file__).parent / "../../output").as_posix())
+    BC_POLICY_CKPT_DIR = (
+        log_dir
+        if log_dir is not None
+        else os.environ.get(
+            "BC_POLICY_TEMPORAL_CKPT_DIR",
+            (Path(vla_bc_policy_temporal.__file__).parent / "../../output").as_posix(),
+        )
+    )
     logger = TensorBoardLogger(
         BC_POLICY_CKPT_DIR, 
         name
@@ -62,9 +73,10 @@ def get_trainer(
         save_last = True,                   # 总是保存最后的 chekcpoint
     ))
 
-    cb_list.append(RichProgressBar(
-        leave = False
-    ))
+    if enable_progress_bar:
+        cb_list.append(RichProgressBar(
+            leave = False
+        ))
     cb_list.append(LearningRateMonitor(
         "step"
     ))
@@ -72,6 +84,9 @@ def get_trainer(
         cb_list.append(EarlyStopping(
             monitor = monitor_metrics, mode = "min", patience = patience, verbose = True
         ))
+
+    if extra_callbacks is not None:
+        cb_list.extend(extra_callbacks)
 
     if optuna_trial is not None:
         from optuna_integration import PyTorchLightningPruningCallback
@@ -89,6 +104,7 @@ def get_trainer(
 
         gradient_clip_val = gradient_clip_val,
         gradient_clip_algorithm = "norm",
+        enable_progress_bar = enable_progress_bar,
     )
     return trainer
     # trainer.fit(model, data_module)

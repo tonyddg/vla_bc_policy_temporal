@@ -7,6 +7,7 @@ in persistent buffers/extra_state, so load_from_checkpoint() needs no YAML.
 """
 from __future__ import annotations
 from copy import deepcopy
+import math
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional, Union
 
@@ -175,6 +176,8 @@ class BCPolicy(pl.LightningModule):
             vector_method=vector_method, action_method=action_method,
             traject_method=traject_method, method_by_key=method_by_key,
         )
+        self._val_episode_stats: dict[int, dict[str, float]] = {}
+        self._best_val_macro_mae = math.inf
         if data_module is not None:
             example_obs, _, example_traj, example_masks = data_module.get_random_batch(batch_size=1)
             self.example_input_array = {
@@ -243,12 +246,138 @@ class BCPolicy(pl.LightningModule):
             metrics[f"{name}_RMSE"] = group_values.square().mean().sqrt()
         return metrics
 
+    @torch.no_grad()
+    def _accumulate_validation_episode_stats(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        masks: Mapping[str, torch.Tensor],
+    ) -> None:
+        """Accumulate absolute errors without averaging away episode weights."""
+        episode_ids = masks.get("episode_id")
+        if episode_ids is None:
+            raise KeyError(
+                "Validation batches must contain masks['episode_id'] so that "
+                "val_MAE_macro can be computed."
+            )
+
+        valid = masks["action_valid_mask"].to(
+            device=prediction.device, dtype=torch.bool
+        )
+        errors = (prediction.detach().float() - target.detach().float()).abs()
+        valid_errors = errors * valid.unsqueeze(-1)
+
+        episode_ids_cpu = episode_ids.detach().to(device="cpu", dtype=torch.long)
+        valid_errors_cpu = valid_errors.detach().to(
+            device="cpu", dtype=torch.float64
+        )
+        valid_cpu = valid.detach().to(device="cpu", dtype=torch.float64)
+        sample_abs_sum_cpu = valid_errors_cpu.sum(dim=(1, 2))
+        sample_count_cpu = valid_cpu.sum(dim=1) * self.action_dim
+        group_counts_cpu = {
+            name: valid_cpu.sum(dim=1) * (end - start)
+            for name, (start, end) in (self.action_group or {}).items()
+        }
+        group_sums_cpu = {
+            name: valid_errors_cpu[:, :, start:end].sum(dim=(1, 2))
+            for name, (start, end) in (self.action_group or {}).items()
+        }
+
+        for row, episode_id in enumerate(episode_ids_cpu.tolist()):
+            stats = self._val_episode_stats.setdefault(
+                int(episode_id),
+                {"abs_sum": 0.0, "count": 0.0},
+            )
+            stats["abs_sum"] += sample_abs_sum_cpu[row].item()
+            stats["count"] += sample_count_cpu[row].item()
+
+            for name in group_sums_cpu:
+                group_key = f"{name}_abs_sum"
+                group_count_key = f"{name}_count"
+                stats.setdefault(group_key, 0.0)
+                stats.setdefault(group_count_key, 0.0)
+                stats[group_key] += group_sums_cpu[name][row].item()
+                stats[group_count_key] += group_counts_cpu[name][row].item()
+
+    def _distributed_episode_stats(self) -> dict[int, dict[str, float]]:
+        """Merge episode accumulators across DDP ranks before computing a macro."""
+        if (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size() == 1
+        ):
+            return self._val_episode_stats
+
+        gathered: list[Optional[dict[int, dict[str, float]]]] = [
+            None for _ in range(torch.distributed.get_world_size())
+        ]
+        torch.distributed.all_gather_object(gathered, self._val_episode_stats)
+
+        merged: dict[int, dict[str, float]] = {}
+        for rank_stats in gathered:
+            if rank_stats is None:
+                raise RuntimeError("Failed to gather validation episode statistics")
+            for episode_id, values in rank_stats.items():
+                target_stats = merged.setdefault(episode_id, {})
+                for key, value in values.items():
+                    target_stats[key] = target_stats.get(key, 0.0) + float(value)
+        return merged
+
+    def on_fit_start(self) -> None:
+        self._best_val_macro_mae = math.inf
+
+    def on_validation_epoch_start(self) -> None:
+        self._val_episode_stats = {}
+
+    def on_validation_epoch_end(self) -> None:
+        if self.trainer.sanity_checking:
+            return
+
+        stats = self._distributed_episode_stats()
+        if not stats:
+            raise RuntimeError("No validation episode statistics were accumulated")
+
+        per_episode_mae = []
+        for values in stats.values():
+            if values["count"] <= 0:
+                raise RuntimeError("Validation episode has no valid action elements")
+            per_episode_mae.append(values["abs_sum"] / values["count"])
+
+        macro_mae = sum(per_episode_mae) / len(per_episode_mae)
+        if not math.isfinite(macro_mae):
+            raise RuntimeError(f"Non-finite val_MAE_macro: {macro_mae}")
+
+        self._best_val_macro_mae = min(self._best_val_macro_mae, macro_mae)
+        self.log(
+            "val_MAE_macro", macro_mae, on_epoch=True,
+            prog_bar=True, sync_dist=False,
+        )
+        self.log(
+            "val_MAE_macro_best", self._best_val_macro_mae, on_epoch=True,
+            sync_dist=False,
+        )
+
+        for name in (self.action_group or {}):
+            group_mae = sum(
+                values[f"{name}_abs_sum"] / values[f"{name}_count"]
+                for values in stats.values()
+            ) / len(stats)
+            self.log(
+                f"val_{name}_MAE_macro", group_mae,
+                on_epoch=True, sync_dist=False,
+            )
+
     def get_loss(self, obs, target_action_norm, traject, masks):
         pred_action_norm = self(obs, traject, masks)
         return self.compute_action_loss(pred_action_norm, target_action_norm,
                                         masks["action_valid_mask"]), pred_action_norm
 
-    def _shared_step(self, batch, phase: str):
+    def _shared_step(
+        self,
+        batch,
+        phase: str,
+        is_compute_episode_metrics: bool = False,
+    ):
         obs, actions, trajects, masks = batch
         target_normalized = self.normalizer.normalize_action(actions)
         loss, predicted = self.get_loss(obs, target_normalized, trajects, masks)
@@ -261,13 +390,19 @@ class BCPolicy(pl.LightningModule):
             self.log(f"{phase}_{key}", val, batch_size=batch_size,
                      on_step=False, on_epoch=True,
                      prog_bar=phase == "val" and key == self.key_metrics)
+        if is_compute_episode_metrics:
+            self._accumulate_validation_episode_stats(
+                predicted, target_normalized, masks
+            )
         return loss
 
     def training_step(self, batch, batch_idx: int):
         return self._shared_step(batch, "train")
 
     def validation_step(self, batch, batch_idx: int):
-        return self._shared_step(batch, "val")
+        return self._shared_step(
+            batch, "val", is_compute_episode_metrics=True
+        )
 
     def configure_optimizers(self):
         if self.is_use_adam:

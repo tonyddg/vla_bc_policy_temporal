@@ -196,14 +196,14 @@ if __name__ == "__main__":
     def main(
         repo_id: str = "tianyi_test",
         output_path: str = "output/train_stats.yaml",
-        batch_size: int = 512,
-        num_workers: int = 8,
+        batch_size: int = 256,
+        num_workers: int = 16,
         max_batches: Optional[int] = None,
 
         is_mshab_repo: bool = False,
 
         is_split_val: bool = True,
-        val_ratio: float = 0.05,
+        val_ratio: float = 0.10,
         seed: int = 42,
     ) -> None:
         if is_mshab_repo:

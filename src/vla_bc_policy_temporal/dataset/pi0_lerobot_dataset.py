@@ -152,16 +152,32 @@ class Pi0LeRobotDatasetConfig:
         dim: T 所在维度, 对于 batched obs 为 [B, N], 可取 1 转为 [B, T, N]
         '''
         seq_len = len(obs_steps)
+        if seq_len == 0:
+            raise ValueError("obs_steps must not be empty")
+
+        if is_img_obs_cur_only:
+            image_steps = [obs_steps[-1]]
+        else:
+            image_steps = obs_steps
+        if any(IMAGE_OBS_KEY not in step for step in image_steps):
+            raise KeyError(
+                "Image observations are required for every retained image step"
+            )
+        if any(VECTION_OBS_KEY not in step for step in obs_steps):
+            raise KeyError(
+                "Vector observations are required for every temporal step"
+            )
+
         return {
             IMAGE_OBS_KEY: {
                 key: torch.stack(
                     [
                         torch.as_tensor(step[IMAGE_OBS_KEY][key])
-                        for idx, step in enumerate(obs_steps) if (not is_img_obs_cur_only or (idx == seq_len - 1))
+                        for step in image_steps
                     ],
                     dim = dim,
                 ).to(device = device)
-                for key in obs_steps[0][IMAGE_OBS_KEY]
+                for key in image_steps[0][IMAGE_OBS_KEY]
             },
             VECTION_OBS_KEY: {
                 key: torch.stack(
@@ -248,6 +264,39 @@ class Pi0LeRobotDataset(Dataset):
         self._traj_view = hf_dataset.select_columns(
             [self.ep_key, self.traject_sample_key]
         )
+        # ObservationBuilder only needs vectors. Camera tensors supplied by
+        # detach.h5 are loaded separately for the current frame only; avoid
+        # decoding every parquet RGB column for each historical observation.
+        observation_columns = [
+            self.ep_key,
+            self.frame_key,
+            *self.dataset_config.vec_obs_keys,
+        ]
+        for camera in self.dataset_config.camera_config_dict.values():
+            for attr_name in ("depth_key", "image_key", "rgb_key"):
+                source_key = getattr(camera, attr_name, None)
+                if source_key is not None:
+                    observation_columns.append(source_key)
+        observation_columns = list(dict.fromkeys(observation_columns))
+        available_columns = set(hf_dataset.column_names)
+        required_columns = [
+            self.ep_key,
+            self.frame_key,
+            *self.dataset_config.vec_obs_keys,
+        ]
+        missing_columns = [
+            key for key in required_columns
+            if key not in available_columns
+        ]
+        if missing_columns:
+            raise KeyError(
+                "Missing required metadata/vector columns in LeRobot parquet: "
+                f"{missing_columns}"
+            )
+        self._obs_view = hf_dataset.select_columns([
+            key for key in observation_columns
+            if key in available_columns
+        ])
 
     def __len__(self):
         return len(self.ds)
@@ -428,116 +477,122 @@ class Pi0LeRobotDataset(Dataset):
 
         return trajects, valid_mask
 
+    def _base_sample(self, idx: int) -> dict:
+        """Read only vectors/metadata; camera tensors come from detach.h5."""
+        return dict(self._obs_view[int(idx)])
+
     def __getitem__(self, idx: int):
         idx = int(idx)
 
         if not (0 <= idx < len(self)):
             raise IndexError(idx)
 
-        current_sample = self.ds[idx]
-        episode_idx, frame_idx = self._episode_frame(
-            current_sample
-        )
+        base_cache: dict[int, dict] = {}
+        vector_cache: dict[int, dict] = {}
+        full_obs_cache: dict[int, dict] = {}
+
+        def get_base_sample(sample_idx: int) -> dict:
+            sample_idx = int(sample_idx)
+            if sample_idx not in base_cache:
+                base_cache[sample_idx] = self._base_sample(sample_idx)
+            return base_cache[sample_idx]
+
+        current_sample = dict(get_base_sample(idx))
+        episode_idx, frame_idx = self._episode_frame(current_sample)
+
+        def validate_sample(sample_idx: int) -> dict:
+            sample = get_base_sample(sample_idx)
+            actual_episode, actual_frame = self._episode_frame(sample)
+            expected_frame = frame_idx - (idx - sample_idx)
+            if actual_episode != episode_idx or actual_frame != expected_frame:
+                raise RuntimeError(
+                    "Observation window crossed an episode boundary, "
+                    "or frame_index is noncontiguous within this episode"
+                )
+            return sample
+
+        def get_vector_step(sample_idx: int) -> dict:
+            sample_idx = int(sample_idx)
+            if sample_idx not in vector_cache:
+                sample = validate_sample(sample_idx)
+                vector_cache[sample_idx] = {
+                    VECTION_OBS_KEY: self.sample_to_obs.get_vector_obs(sample)
+                }
+            return vector_cache[sample_idx]
+
+        def get_full_step(sample_idx: int) -> dict:
+            sample_idx = int(sample_idx)
+            if sample_idx not in full_obs_cache:
+                sample = dict(validate_sample(sample_idx))
+                sample = self._load_detach_sample(sample)
+                full_obs_cache[sample_idx] = self.sample_to_obs.get_obs(sample)
+            return full_obs_cache[sample_idx]
 
         # frame_idx 从 episode 的第 0 帧开始
         episode_start = idx - frame_idx
 
         if episode_start < 0:
             raise ValueError("frame_index is incompatible with the dataset index")
-        first_ep, first_frame = self._episode_frame(self.ds[episode_start])
+        first_ep, first_frame = self._episode_frame(
+            get_base_sample(episode_start)
+        )
         if first_ep != episode_idx or first_frame != 0:
             raise ValueError(
                 "frame_index must be contiguous and zero-based within each episode; "
                 "dataset indexing is incompatible with frame_index"
             )
 
-        # -------- 历史观测 --------
-
-        obs_cache = {}
         obs_steps = []
         obs_mask_values = []
         padding_obs = None
+        is_img_obs_cur_only = self.dataset_config.is_img_obs_cur_only
 
-        # 如果存在重复观测则构造
+        # Build the repeated leading observation from the first frame. Vector
+        # history does not need the HDF5 depth tensors.
         if idx - self.observation_horizon + 1 < episode_start:
-            first_sample = dict(
-                current_sample if idx == episode_start
-                else self.ds[episode_start]
-            )
-
+            first_sample = dict(get_base_sample(episode_start))
             first_ep, _ = self._episode_frame(first_sample)
             if first_ep != episode_idx:
                 raise RuntimeError(
                     "Observation window crossed episode boundary"
                 )
 
-            first_sample = self._load_detach_sample(first_sample)
-            # 缓存真实第一帧
-            obs_cache[episode_start] = (
-                self.sample_to_obs.get_obs(first_sample)
-            )
-
-            # 构建 padding 观测
-            # padding_sample = dict(first_sample)
-            # if self.padding_obs_zero_keys is not None:
-
-            #     for key in self.padding_obs_zero_keys:
-            #         if key not in padding_sample:
-            #             raise KeyError(
-            #                 f"repeat_obs_zero_keys: missing {key!r}"
-            #             )
-            #         padding_sample[key] = torch.zeros_like(padding_sample[key])
-
             padding_sample = self.dataset_config.get_padding_obs_sample(
                 first_sample
             )
-            padding_obs = self.sample_to_obs.get_obs(padding_sample)
+            if is_img_obs_cur_only:
+                padding_obs = {
+                    VECTION_OBS_KEY: self.sample_to_obs.get_vector_obs(
+                        padding_sample
+                    )
+                }
+            else:
+                first_sample = self._load_detach_sample(first_sample)
+                padding_sample = self.dataset_config.get_padding_obs_sample(
+                    first_sample
+                )
+                padding_obs = self.sample_to_obs.get_obs(padding_sample)
 
-        # 从最早的历史帧遍历到当前帧
+        # From the oldest history frame through the current frame.
         for offset in range(self.observation_horizon - 1, -1, -1):
             requested_idx = idx - offset
-
             is_valid = requested_idx >= episode_start
             obs_mask_values.append(is_valid)
 
-            # 超出开头时重复 episode 第一帧
-            sample_idx = max(
-                episode_start,
-                requested_idx,
-            )
-
+            # Beyond the episode start, repeat the first valid observation.
+            sample_idx = max(episode_start, requested_idx)
             if not is_valid:
                 obs_steps.append(padding_obs)
                 continue
 
-            # 有效 frame 或没有 repeat_obs 采用旧实现
-            if sample_idx not in obs_cache:
-                frame_sample = dict(
-                    current_sample
-                    if sample_idx == idx
-                    else self.ds[sample_idx]
-                )
+            if is_img_obs_cur_only and sample_idx != idx:
+                obs_steps.append(get_vector_step(sample_idx))
+            else:
+                obs_steps.append(get_full_step(sample_idx))
 
-                actual_episode, actual_frame = self._episode_frame(frame_sample)
-                expected_frame = frame_idx - (idx - sample_idx)
-                if actual_episode != episode_idx or actual_frame != expected_frame:
-                    raise RuntimeError(
-                        "Observation window crossed an episode boundary, "
-                        "or frame_index is noncontiguous within this episode"
-                    )
-
-                frame_sample = self._load_detach_sample(
-                    frame_sample
-                )
-
-                obs_cache[sample_idx] = (
-                    self.sample_to_obs.get_obs(frame_sample)
-                )
-
-            obs_steps.append(obs_cache[sample_idx])
-
-        # [T1, ...]
-        obs = self.dataset_config.stack_temporal_obs(obs_steps, self.dataset_config.is_img_obs_cur_only)
+        obs = self.dataset_config.stack_temporal_obs(
+            obs_steps, is_img_obs_cur_only
+        )
 
         # -------- 未来动作 --------
 
@@ -551,6 +606,9 @@ class Pi0LeRobotDataset(Dataset):
             ),
             "action_valid_mask": action_mask,
             "traject_valid_mask": traject_mask,
+            # Validation needs this metadata to compute episode-level metrics.
+            # The extractor ignores unknown mask entries.
+            "episode_id": torch.tensor(episode_idx, dtype=torch.long),
         }
         return obs, actions, trajects, masks
 

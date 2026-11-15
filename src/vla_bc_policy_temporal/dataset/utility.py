@@ -170,6 +170,7 @@ def get_random_pi0_lerobot_batch(
         "obs_valid_mask": torch.ones(batch_size, observation_horizon, dtype=torch.bool, device=device),
         "action_valid_mask": torch.ones(batch_size, action_horizon, dtype=torch.bool, device=device),
         "traject_valid_mask": torch.ones(batch_size, traject_horizon, dtype=torch.bool, device=device),
+        "episode_id": torch.arange(batch_size, dtype=torch.long, device=device),
     }
     return obs, action, traject, masks
 

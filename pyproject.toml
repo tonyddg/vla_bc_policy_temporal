@@ -38,4 +38,5 @@ train = [
     "matplotlib>=3.10.9",
     "dotenv>=0.9.9",
     "scikit-learn>=1.7.2",
+    "optuna-dashboard>=0.21.0",
 ]

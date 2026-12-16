@@ -1,5 +1,42 @@
 import torch
 from torch import nn
+from torch.nn import functional as F
+
+class SpatialSoftmax(nn.Module):
+    def __init__(self, temperature: float = 1.0):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, X: torch.Tensor):
+        B, C, H, W = X.shape
+
+        weight = torch.reshape(X, (B, C, H * W))
+        weight = F.softmax(weight / self.temperature, dim = -1)
+        weight = torch.reshape(weight, (B, C, H, W))
+
+        y_idx = torch.linspace(-1, 1, H, device = X.device, dtype = X.dtype)
+        y_idx = y_idx.reshape((1, 1, H))
+
+        x_idx = torch.linspace(-1, 1, W, device = X.device, dtype = X.dtype)
+        x_idx = x_idx.reshape((1, 1, W))
+
+        if H == 1:
+            y_idx = torch.zeros_like(y_idx)
+        if W == 1:
+            x_idx = torch.zeros_like(x_idx)
+
+        y_center = torch.sum(
+            # B, C, H 求和得到单个 Y 轴上的权重
+            torch.sum(weight, dim = -1) * y_idx, dim = -1
+        ) # B, C
+        x_center = torch.sum(
+            # B, C, W
+            torch.sum(weight, dim = -2) * x_idx, dim = -1
+        ) # B, C
+
+        # B, 2C
+        res = torch.concat([y_center, x_center], dim = -1)
+        return res
 
 class ResidualConv(nn.Module):
     def __init__(
@@ -7,11 +44,20 @@ class ResidualConv(nn.Module):
             in_channels: int,
             out_channels: int | None = None,
             stride: int = 1,
+            # 使用 GroupNorm 代替 BatchNorm
+            is_use_group_norm: bool = False,
+            num_group_channels: int = 8, # 每个 group 内的特征数
         ):
         super().__init__()
 
         if out_channels is None:
             out_channels = in_channels
+
+        def norm_layer():
+            if is_use_group_norm:
+                return nn.GroupNorm(out_channels // num_group_channels, out_channels)
+            else:
+                return nn.BatchNorm2d(out_channels)
 
         self.main_side = nn.Sequential(
             nn.Conv2d(
@@ -19,12 +65,16 @@ class ResidualConv(nn.Module):
                 # BN 本身已经有可学习的 weight 和 bias，Conv 的 bias 基本会被 BN 抵消
                 kernel_size = 3, stride = stride, padding = 1, bias = False
             ), 
-            nn.BatchNorm2d(out_channels), nn.ReLU(True),
+
+            norm_layer(),
+
+            nn.ReLU(True),
             nn.Conv2d(
                 out_channels, out_channels,
                 kernel_size = 3, stride = 1, padding = 1, bias = False
             ), 
-            nn.BatchNorm2d(out_channels)
+
+            norm_layer(),
         )
 
         # 当输入通道与主干通道不同时, 需要使用 1x1 卷积调整通道数
@@ -34,7 +84,8 @@ class ResidualConv(nn.Module):
                     in_channels, out_channels,
                     kernel_size = 1, stride = stride, padding = 0, bias = False
                 ),
-                nn.BatchNorm2d(out_channels)
+
+                norm_layer(),
             )
         else:
             self.res_side = nn.Identity()
@@ -52,7 +103,10 @@ class ResNetStage(nn.Module):
             in_channels: int,
             out_channels: int,
             num_resconv: int,
-            shrink_feat: bool = True
+            shrink_feat: bool = True,
+            # 使用 GroupNorm 代替 BatchNorm
+            is_use_group_norm: bool = False,
+            num_group_channels: int = 8, # 每个 group 内的特征数
         ):
         '''
         * `shrink_feat` 是否采用特征大小减半的结构
@@ -68,12 +122,16 @@ class ResNetStage(nn.Module):
             # 每个 ResNet Stage 中, 由第一个 ResBlock 负责转换通道数与降低特征尺寸
             if i == 0:
                 blks.append(ResidualConv(
-                    in_channels, out_channels, first_stride
+                    in_channels, out_channels, first_stride, 
+                    is_use_group_norm = is_use_group_norm,
+                    num_group_channels = num_group_channels,
                 ))
             # 后续 ResBlock 仅提取特征
             else:
                 blks.append(ResidualConv(
-                    out_channels, out_channels, 1
+                    out_channels, out_channels, 1,
+                    is_use_group_norm = is_use_group_norm,
+                    num_group_channels = num_group_channels,
                 ))
         self.model = nn.Sequential(*blks)
     
@@ -87,7 +145,13 @@ class ResNetEncoder(nn.Module):
         # 取 [3, 4, 6, 3] 变为 ResNet-34
         block_repeat: list[int] = [2, 2, 2, 2],
         # 取 [32, 32, 64, 128, 256] 变为半宽形式的 ResNet
-        feat_channels: list[int] = [64, 64, 128, 256, 512]
+        feat_channels: list[int] = [64, 64, 128, 256, 512],
+        # 启用空间 softmax, 启用后输出的特征为 2 * feat_channels[-1]
+        is_use_spatial_softmax: bool = False,
+        temperature: float = 1.0, # softmax 温度
+        # 使用 GroupNorm 代替 BatchNorm
+        is_use_group_norm: bool = False,
+        num_group_channels: int = 8, # 每个 group 内的特征数
     ):
         super().__init__()
 
@@ -97,25 +161,27 @@ class ResNetEncoder(nn.Module):
             nn.MaxPool2d(3, 2, 1)
         )
 
-        
         stage_list = []
         for i in range(4):
             stage_list.append(
                 ResNetStage(
                     feat_channels[i], feat_channels[i + 1], block_repeat[i], 
-                    False if i == 0 else True # 第一个 Stage 没有对特征尺寸减半
+                    False if i == 0 else True, # 第一个 Stage 没有对特征尺寸减半
+                    is_use_group_norm = is_use_group_norm,
+                    num_group_channels = num_group_channels,
                 )
             )
-        # s2 = ResNetStage(64, 64, block_repeat[0], False)
-        # s3 = ResNetStage(64, 128, block_repeat[1], True)
-        # s4 = ResNetStage(128, 256, block_repeat[2], True)
-        # s5 = ResNetStage(256, 512, block_repeat[3], True)
 
-        dense = nn.Sequential(
-            # 同样使用了全局均值池化将图像转为特征
-            nn.AdaptiveAvgPool2d((1, 1)),
-            nn.Flatten(),
-        )
+        if is_use_spatial_softmax:
+            dense = SpatialSoftmax(
+                temperature = temperature
+            )
+        else:
+            dense = nn.Sequential(
+                # 同样使用了全局均值池化将图像转为特征
+                nn.AdaptiveAvgPool2d((1, 1)),
+                nn.Flatten(),
+            )
 
         stage_list.insert(0, head)
         stage_list.append(dense)

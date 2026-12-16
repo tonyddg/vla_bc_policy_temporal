@@ -211,10 +211,10 @@ if __name__ == "__main__":
                 repo_id = repo_id,
                 dataset_config = {
                     "camera_config_dict": to_raw_camera_config_dict(MshabCameraConfig),
-                    "vec_obs_keys": ["pi0_state", "qpos"],
+                    "vec_obs_keys": ["qpos", "pi0_state", "odom_rel"],
 
-                    "ep_key": "episode_idx",
-                    "frame_key": "frame_idx",
+                    "ep_key": "episode_index",
+                    "frame_key": "frame_index",
 
                     "observation_horizon": 1,
                     "action_horizon": 1,

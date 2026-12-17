@@ -16,7 +16,8 @@ class MlpTemproalEncoder(nn.Module):
         mlp_type: MlpType = "mlp",
         mlp_kwargs: Mapping[str, Any] = {},
 
-        # 关注位置, 暂时没有相关实现
+        # 取 True 时, MLP 的 output dim 将变为 out_dim - input_dim
+        is_concat_extract_idx: bool = False,
         extract_idx: int = -1,
     ) -> None:
         super().__init__()
@@ -25,9 +26,16 @@ class MlpTemproalEncoder(nn.Module):
         self.out_dim = out_dim
         self.seq_len = seq_len
 
+        self.is_concat_extract_idx = is_concat_extract_idx
+        self.extract_idx = extract_idx
+
         self.mlp_kwargs = dict(mlp_kwargs)
         self.mlp_kwargs["num_in_feats"] = self.input_dim * self.seq_len
-        self.mlp_kwargs["num_out_feats"] = self.out_dim
+
+        if is_concat_extract_idx:
+            self.mlp_kwargs["num_out_feats"] = self.out_dim - self.input_dim
+        else:
+            self.mlp_kwargs["num_out_feats"] = self.out_dim
 
         self.decoder = get_mlp(mlp_type)(**self.mlp_kwargs)
 
@@ -38,7 +46,11 @@ class MlpTemproalEncoder(nn.Module):
         assert T == self.seq_len
         assert F == self.input_dim
 
-        return self.decoder(X.flatten(1))
+        feat = self.decoder(X.flatten(1))
+        if self.is_concat_extract_idx:
+            return torch.concat([feat, X], dim = -1)
+        else:
+            return feat
 
 ###
 

@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -38,11 +40,34 @@ class SpatialSoftmax(nn.Module):
         res = torch.concat([y_center, x_center], dim = -1)
         return res
 
+def make_norm_layer(
+    num_channels: int,
+    is_use_group_norm: bool = False,
+    num_group_channels: int = 8,
+) -> nn.Module:
+
+    if not is_use_group_norm:
+        return nn.BatchNorm2d(num_channels)
+
+    if num_group_channels <= 0:
+        raise ValueError("num_group_channels must be positive")
+
+    if num_channels % num_group_channels != 0:
+        raise ValueError(
+            f"num_channels ({num_channels}) must be divisible "
+            f"by num_group_channels ({num_group_channels})"
+        )
+
+    return nn.GroupNorm(
+        num_groups=num_channels // num_group_channels,
+        num_channels=num_channels,
+    )
+
 class ResidualConv(nn.Module):
     def __init__(
             self,
             in_channels: int,
-            out_channels: int | None = None,
+            out_channels: Optional[int] = None,
             stride: int = 1,
             # 使用 GroupNorm 代替 BatchNorm
             is_use_group_norm: bool = False,
@@ -54,11 +79,12 @@ class ResidualConv(nn.Module):
             out_channels = in_channels
 
         def norm_layer():
-            if is_use_group_norm:
-                return nn.GroupNorm(out_channels // num_group_channels, out_channels)
-            else:
-                return nn.BatchNorm2d(out_channels)
-
+            return make_norm_layer(
+                out_channels,
+                is_use_group_norm,
+                num_group_channels,
+            )
+        
         self.main_side = nn.Sequential(
             nn.Conv2d(
                 in_channels, out_channels,
@@ -152,12 +178,22 @@ class ResNetEncoder(nn.Module):
         # 使用 GroupNorm 代替 BatchNorm
         is_use_group_norm: bool = False,
         num_group_channels: int = 8, # 每个 group 内的特征数
+        # 是否使用推荐方式初始化权重
+        is_init_weight: bool = True,
+        # 将残差主分支最后一个归一化层的缩放参数初始化为 0
+        # 初始状态下主要由 Shortcut 传递特征, torch vision 推荐做法
+        is_zero_init_residual: bool = False, 
     ):
         super().__init__()
 
         head = nn.Sequential(
             nn.Conv2d(in_channels, feat_channels[0], 7, 2, 3),
-            nn.BatchNorm2d(feat_channels[0]), nn.ReLU(True),
+            make_norm_layer(
+                feat_channels[0],
+                is_use_group_norm,
+                num_group_channels,
+            ),
+            nn.ReLU(True),
             nn.MaxPool2d(3, 2, 1)
         )
 
@@ -190,15 +226,24 @@ class ResNetEncoder(nn.Module):
         #     head, s2, s3, s4, s5, dense
         # )
 
-        self.init_weight()
+        if is_init_weight:
+            self.init_weight(is_zero_init_residual)
 
-    def init_weight(self):
+    def init_weight(
+        self,
+        zero_init_residual: bool
+    ):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
-            elif isinstance(m, nn.BatchNorm2d):
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
                 nn.init.ones_(m.weight)
                 nn.init.zeros_(m.bias)
+
+        if zero_init_residual:
+            for m in self.modules():
+                if isinstance(m, ResidualConv):
+                    nn.init.zeros_(m.main_side[-1].weight)
 
     def forward(self, X):
         return self.model(X)

@@ -48,7 +48,7 @@ class MlpTemproalEncoder(nn.Module):
 
         feat = self.decoder(X.flatten(1))
         if self.is_concat_extract_idx:
-            return torch.concat([feat, X], dim = -1)
+            return torch.concat([feat, X[:, self.extract_idx, :]], dim = -1)
         else:
             return feat
 
